@@ -1,0 +1,5 @@
+{
+  "id": "com.manifestbro.installer.manifest",
+  "version": "0.0.2",
+  "serviceFiles": ["install.service"]
+}
