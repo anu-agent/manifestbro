@@ -259,6 +259,12 @@ async function run() {
 
 	log(rooted ? 'rooted: YES' : 'rooted: NO (timed out after 60s)');
 
+	log('clean up')
+	const remove = await call('luna://com.webos.service.bus/removeManifestsDir', {
+		prefix: '/media/internal/downloads',
+		dirpath: '.'
+	});
+
 	// let every queued log reach the server before asking it to shut down
 	await logQueue;
 	fetch('/exit').catch(() => {});
