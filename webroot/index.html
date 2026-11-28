@@ -41,7 +41,7 @@ const logDiv = document.getElementById('log');
 // queue logs (using promise chain trick), so they arrive back in the correct order
 let logQueue = Promise.resolve();
 
-function log(message) {
+function log(message, color) {
   // Send strings as they are; turn anything else (objects, arrays, numbers) into JSON
   const messageStr = typeof message === 'string'
     ? message
@@ -58,6 +58,7 @@ function log(message) {
 
   // append to log (timestamps gray)
   const logEntry = document.createElement('div');
+  if (color) logEntry.style.color = color;  // color the message (the timestamp stays gray)
   const timeSpan = document.createElement('span');
   timeSpan.className = 'time';
   timeSpan.textContent = time;
@@ -190,6 +191,15 @@ function sleep(ms) {
 	return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+// semver comparison function
+function compareVersion(a, b) {
+	for (let i = 0; i < Math.max(a.length, b.length); i++) {
+		const diff = (a[i] || 0) - (b[i] || 0);
+		if (diff) return diff;
+	}
+	return 0;
+}
+
 async function run() {
 	log("getting TV info")
 	const tvInfo = await call(
@@ -207,6 +217,16 @@ async function run() {
 	}
 	else {
 		log('your computer is reachable at ' + base);
+	}
+
+	// warn if the TV's sdkVersion is not compatible with this method
+	const sdkParts = String(tvInfo.sdkVersion ?? '').split('.').map(Number);
+	if (tvInfo.sdkVersion && sdkParts.every(Number.isInteger)) {
+		const cmp = compareVersion(sdkParts, [11, 2, 0]);
+		if (cmp < 0)  // 11.0.0 and 11.1.0 are too old
+			log(`your TV is not on 11.2.0 (it is on ${tvInfo.sdkVersion}), this won't work for sure, but trying anyway`, '#ff6b6b');
+		else if (cmp > 0)
+			log(`this sdkVersion ${tvInfo.sdkVersion} was not tested (expect it to be patched), trying anyway`, 'orange');
 	}
 
 	log("downloading files")

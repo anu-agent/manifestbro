@@ -102,6 +102,12 @@ sys.stdout.reconfigure(errors="replace")  ## just in case - ignore cp1252 enc er
 def gray(text):
     return f"\033[90m{text}\033[0m"
 
+def red(text):
+    return f"\033[91m{text}\033[0m"
+
+def orange(text):
+    return f"\033[38;5;208m{text}\033[0m"
+
 
 
 ## configure static fileserver (serving from webroot folder next to this python file)
@@ -307,6 +313,20 @@ info_request = json.dumps({"keys": ["modelName", "otaId", "firmwareVersion", "sd
 tv_info = json.loads(run_on_tv(f"/usr/bin/luna-send-pub -n 1 luna://com.webos.service.tv.systemproperty/getSystemInfo '{info_request}'") or "{}")
 print(f"the TV {tv_ip} is {tv_info.get('modelName')} (otaId {tv_info.get('otaId')}, "
       f"firmware {tv_info.get('firmwareVersion')}, sdkVersion {tv_info.get('sdkVersion')})")
+
+
+sdk_version_text = tv_info.get("sdkVersion")
+try:
+    sdk_version = tuple(int(part) for part in sdk_version_text.split("."))
+except (AttributeError, ValueError):
+    sdk_version = None  ## something is really wrong if we get here, but let's try to continue
+if sdk_version is not None:
+    if sdk_version < (11, 2, 0):  ## 11.0.0 and 11.1.0 are too old
+        print(red(f"your TV is not on 11.2.0 (it is on {sdk_version_text}), this won't work for sure, but trying anyway"))
+    elif sdk_version > (11, 2, 0):
+        print(orange(f"this sdkVersion {sdk_version_text} was not tested (expect it to be patched), trying anyway"))
+        
+
 
 ## let the TV download the page, to find out if a firewall would be a problem (and not tinybrowser)
 print(f"checking that the TV can reach {page_url}")

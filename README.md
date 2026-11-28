@@ -5,7 +5,7 @@ the bros save the day again
 
 ## prerequisites
 
-setup [developer mode](https://webostv.developer.lge.com/develop/getting-started/developer-mode-app) on your webos 26 TV and enable key server in devmode app and keep devmode opened on the TV in the foreground
+setup [developer mode](https://webostv.developer.lge.com/develop/getting-started/developer-mode-app) on your webos TV on version 11.2.0 and enable key server in devmode app and keep devmode opened on the TV in the foreground
 
 
 
