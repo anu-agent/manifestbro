@@ -13,7 +13,7 @@ setup [developer mode](https://webostv.developer.lge.com/develop/getting-started
 
 find the green `code` button here on github -> press `download zip` + unzip the archive.
 
-then run `manifestbro-windows.bat` and when asked, type your devmode passphrase you see displayed on the TV. That's all
+then run `manifestbro-windows.bat` and when asked, type your devmode passphrase you see displayed on the TV. That's all.
 
 If you have python 3.7+ installed on the system, it will use your system python, else it will download portable python from the official python.org site. It will also open the incomming 50000/TCP firewall rule for you while the script runs and will clean it up afterwards (that is why the bat script will ask you for admin access).
 
@@ -29,11 +29,11 @@ cd manifestbro
 python3 manifestbro.py
 ```
 
-and type your devmode passphrase. That's all
+and type your devmode passphrase. That's all.
 
 ## usage (linux, mac)
 
-install linux and git using your system package manager, then
+install python3 and git using your system package manager, then
 
 ```bash
 git clone https://github.com/slatinsky/manifestbro.git
@@ -41,7 +41,7 @@ cd manifestbro
 python3 manifestbro.py
 ```
 
-and type your devmode passphrase. That's all
+and type your devmode passphrase. That's all.
 
 
 ## how it works
