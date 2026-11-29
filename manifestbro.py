@@ -4,50 +4,29 @@
 ##
 ## store your webpage in folder named "webroot" next to this script
 ##
-## Needs Python 3 + SSH OS command. (SSH command should be already included in Windows 10/11, macOS and Linux)
-## On termux first run "pkg install python openssh"
+## Needs Python 3.8+
 ##
-## Usage: python3 manifestbro.py [--passphrase 5E91CB] [--local-ip 192.168.77.167] [--local-port 50000] [--tv-ip 192.168.77.113]
+## Usage: python3 manifestbro.py [--local-ip 192.168.77.167] [--local-port 50000] [--tv-ip 192.168.77.113]
 ##
-## Help
+## Help:
 ## python3 manifestbro.py --help
-##
-## Usage examples (all parameters are optional)
-## python3 manifestbro.py
-## python3 manifestbro.py --passphrase 5E91CB
-## python3 manifestbro.py --tv-ip 192.168.77.113
-## python3 manifestbro.py --tv-ip 192.168.77.113 --passphrase 5E91CB
-## python3 manifestbro.py --local-ip 192.168.77.167 --local-port 50000 --tv-ip 192.168.77.113 --passphrase 5E91CB
 ##
 ## made by Slada
 
-import argparse, atexit, http.client, http.server, json, os, shutil, socket, struct, subprocess, sys, tempfile, threading, urllib.parse, urllib.request
+import argparse, base64, http.client, http.server, json, os, re, socket, ssl, struct, sys, threading, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
 
 local_port = 50000             # port which the TV will use to connect back (change using --port 50000 param)
 
-## optional command line params. Nothing set = find the TV via SSDP and ask for the passphrase
+## optional command line params. Nothing set = find the TV via SSDP
 parser = argparse.ArgumentParser(description="Launch a website on your webos TV using tinybrowser, the easy way")
 parser.add_argument("--local-ip", help="IP of this computer which the TV will use to connect back (default: autodetect)")
 parser.add_argument("--local-port", type=int, default=local_port, help=f"port which the TV will use to connect back (default: {local_port})")
-parser.add_argument("--tv-ip", help="IP of your TV (default: finds it via SSDP)")
-parser.add_argument("--passphrase", help="passphrase from the devmode app")
+parser.add_argument("--tv-ip", help="IP of your TV (default: finds TVs via SSDP and lets you pick one)")
 args = parser.parse_args()
 if not 0 < args.local_port < 65536:
     parser.error(f"--local-port must be between 1 and 65535, not {args.local_port}")
 local_port = args.local_port
-
-## we need the OS ssh + ssh-keygen commands, so check for them first (better than to find out that we don't have ssh available in the middle of the program)
-missing_commands = [command for command in ("ssh", "ssh-keygen") if not shutil.which(command)]
-if missing_commands:
-    if "com.termux" in sys.prefix:
-        how_to_install = 'run "pkg install openssh -y"'
-    elif os.name == "nt":
-        how_to_install = 'add "OpenSSH Client" in Settings -> Optional features, then open a new terminal'
-    else:
-        how_to_install = 'install the OpenSSH client using your package manager (for example "sudo apt install openssh-client")'
-    what_is_missing = "ssh and ssh-keygen commands are" if len(missing_commands) == 2 else f"{missing_commands[0]} command is"
-    sys.exit(f"the {what_is_missing} missing (this program needs them to talk to the TV).\nTo fix it, {how_to_install} and run this again.")
-
 
 ## dependencies we fetch from the webosbrew org github repo if we don't have them yet
 downloads = {
@@ -97,23 +76,16 @@ if missing:
 ## handle windows weirdness with ANSI colors
 if os.name == "nt":
     os.system("")  ## turns on ANSI colors in cmd.exe
-sys.stdout.reconfigure(errors="replace")  ## just in case - ignore cp1252 enc errors (on windows) if stdout is redirected istead of crashing (but we are not sending emojis, so this should not be needed)
+sys.stdout.reconfigure(errors="replace")
 
 def gray(text):
     return f"\033[90m{text}\033[0m"
-
-def red(text):
-    return f"\033[91m{text}\033[0m"
-
-def orange(text):
-    return f"\033[38;5;208m{text}\033[0m"
-
 
 
 ## configure static fileserver (serving from webroot folder next to this python file)
 webroot = os.path.join(script_dir, "webroot")
 os.chdir(webroot)
-http.server.ThreadingHTTPServer.request_queue_size = 128  ## keep 128 requests in the queue just in case the default 5 wound not be enough
+http.server.ThreadingHTTPServer.request_queue_size = 128
 
 page_is_done = threading.Event()  ## the page asked us to quit (see /exit below), so the main thread can stop waiting
 
@@ -153,15 +125,39 @@ except OSError as error:
              f"pick another one with --local-port and allow it in the firewall if you use one. Or close the program that listens on {local_port} ")
 
 ## answer the TV in the background from now on, so we never have to think about it again
-## (the TV connects back to us while we are still busy with ssh - the curl firewall check and the page load itself)
-## daemon = this thread will not keep the program alive once the main thread is done. (we are sleeping at the end of this file)
 threading.Thread(target=http_server.serve_forever, daemon=True).start()
 
+
+## tell the user a friendly name of the TVs to tell which is which (from UPnP description)
+def tv_name(description_url):
+    try:
+        with urllib.request.urlopen(description_url, timeout=3) as response:
+            return ET.fromstring(response.read()).findtext(".//{*}friendlyName") or "unknown TV"
+    except Exception:
+        return "unknown TV"  ## only for display, never mind
+
+## list fount TVs and let the user pick one (if there is only one, the user just has to press enter)
+def choose_tv(found_tvs):
+    ips = sorted(found_tvs, key=socket.inet_aton)  ## sorted, so the numbers stay the same between runs
+    print(f"found {len(ips)} TV{'s' if len(ips) > 1 else ''}:")
+    for number, ip in enumerate(ips, 1):
+        print(f"  {number}) {tv_name(found_tvs[ip])} ({ip})")
+    try:
+        if len(ips) == 1:
+            input("press enter to continue (CTRL+C to quit) ")
+            return ips[0]
+        while True:
+            answer = input(f"which TV? type its number (1-{len(ips)}) and press enter: ").strip()
+            if answer.isdigit() and 1 <= int(answer) <= len(ips):
+                return ips[int(answer) - 1]
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nno TV selected, bye")
+
+
 ## search for tvs with SSDP (if --tv-ip is not set)
-found_ips = []
-if args.tv_ip:
-    print(f"using TV IP {args.tv_ip} from the command line, skipping SSDP discovery")
-    found_ips.append(args.tv_ip)
+tv_ip = args.tv_ip
+if tv_ip:
+    print(f"using TV IP {tv_ip} from the command line, skipping SSDP discovery")
 else:
     print("discovering TVs via SSDP")
     finder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -193,162 +189,174 @@ else:
             finder.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, adapter)
             finder.sendto(b'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 1\r\n'
                           b'ST: urn:lge-com:service:webos-second-screen:1\r\n\r\n', ("239.255.255.250", 1900))
-        except OSError as error:  ## this adapter can't send multicast, never mind
+        except OSError as error:  ## this adapter can't send multicast
             print(gray(f"skipping SSDP discovery via adapter {name} because of error {error}"))
+    found_tvs = {}  ## TV IP -> URL of its UPnP description (from "Location:" line of the resp)
     while True:
         try:
-            ip = finder.recvfrom(1024)[1][0]
+            answer, (ip, port) = finder.recvfrom(1024)
         except socket.timeout:
             break  ## no more answers
-        if ip not in found_ips:    ## TVs reply multiple times (dedupe them)
-            found_ips.append(ip)
-        # else:
-        #     print(f"TV {ip} replied again")
+        location = re.search(rb"(?im)^location:\s*(\S+)", answer)
+        found_tvs.setdefault(ip, location.group(1).decode() if location else None)
 
-    ## SSDP found nothing (router blocks multicast?, VPN?, mystery issue?), so ask the user for the IP, like we ask them for the passphrase
-    if not found_ips:
+    if found_tvs:
+        tv_ip = choose_tv(found_tvs)
+    else:
+        ## SSDP found nothing (router blocks multicast?, VPN?, mystery issue?), so ask the user for the IP, like we ask them for the passphrase
         print("No LG TVs found via SSDP. Is the TV on? Is it connected to the same network as your computer? VPN turned off?")
-    while not found_ips:
+    while not tv_ip:
         try:
-            typed_ip = input("type TV IP here (from settings->system->network) and press enter: ").strip()
-        except (KeyboardInterrupt, EOFError):  ## nicer msg on ctrl+c / ctrl+d / ctrl+z+enter on win
+            tv_ip = input("type TV IP here (from settings->system->network) and press enter: ").strip()
+        except (KeyboardInterrupt, EOFError):
             sys.exit("\nno TV IP entered, bye")
-        if typed_ip:  ## just enter = ask again
-            found_ips.append(typed_ip)
 
-## collect the SSH key of every TV that has the devmode key server on (the keys are locked with each TV's passphrase)
-## we will then ask the user for a passphrase and it should match one of the TV to which then we will connect to as a prisoner (it is very unlikely that two TVs with keyserver on and on the same LAN network will have the same passphrase)
-tv_keys = {}  ## map TV IP -> locked SSH key
-for ip in found_ips:
-    try:
-        tv_keys[ip] = urllib.request.urlopen(f"http://{ip}:9991/webos_rsa", timeout=2).read()
-        print(f"{ip} is LG TV with devmode key server on")
-    except (OSError, http.client.HTTPException):  ## HTTPException = typo in the IP, like a space in the middle
-        print(f"for {ip} devmode key server is off or not reachable, skipping")
 
-## early exit if nothing found
-if not tv_keys:
-    sys.exit("No LG TV is ready. Turn on Key Server in the Developer Mode app on the TV and run this again.")
-
-## temp file for the key on the filesystem
-key_file, key_path = tempfile.mkstemp()
-os.close(key_file)
-
-## cleanup the SSH key at program exit for security reasons
-def remove_key():
-    if os.path.exists(key_path):
-        os.remove(key_path)
-atexit.register(remove_key)
-
-if os.name == "nt":  ## windows ssh refuses the key if anyone else has access to it (files in TEMP may inherit permissions of other users), so fix that
-    subprocess.run(["icacls", key_path, "/inheritance:r", "/grant:r", f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}:F"],
-                   stdout=subprocess.DEVNULL)
-
-## only now ask for the passphrase, and then connect to TV if we could unlock that key
-tv_ip = None
-passphrase = args.passphrase  ## use --passphrase from the command line (if set)
-while not tv_ip:
-    if not passphrase:
-        try:
-            passphrase = input("type passphrase here (from TV devmode app) and press enter: ").strip()
-        except (KeyboardInterrupt, EOFError):  ## nicer msg on ctrl+c / ctrl+d / ctrl+z+enter on win
-            sys.exit("\nno passphrase entered, bye")
-    for ip, locked_key in tv_keys.items():
-        for attempt in {passphrase, passphrase.upper()}:  ## as typed, and uppercased (in case it was typed in lowercase)
-            with open(key_path, "wb") as f:
-                f.write(locked_key)
-            if subprocess.run(["ssh-keygen", "-q", "-p", "-P", attempt, "-N", "", "-f", key_path],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                print(f"passphrase {attempt} matches for {ip}")
-                tv_ip = ip
-                break
-        if tv_ip:
-            break
-    if not tv_ip:
-        print(f"passphrase {passphrase} does not match any TV, try again")
-        passphrase = None  ## so we ask next time, even when the wrong one came from --passphrase
-
-## we got here, so we found the TV and the passphrase matches. But where should the TV connect back to?
+## where should the TV connect back to?
 if args.local_ip:
     my_ip = args.local_ip
     print(f"using my IP {my_ip} from the command line, skipping autodetection")
 else:
     ## let's be lazy and fake that we are about to send UDP to the TV (we won't actually send it), the OS will tell us the correct IP we would send it from
-    ## we are assuming here that no NAT is between us and the TV, which will be the most common case for the users
     udp_faker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp_faker.connect((tv_ip, 80))
     my_ip = udp_faker.getsockname()[0]
     print(f"my IP to connect to {tv_ip} is {my_ip}")
 page_url = f"http://{my_ip}:{local_port}/index.html"
 
-## this is just a small wrapper to run shell commands as prisoner on the TV
-def run_on_tv(command, give_up_after=30):
-    ssh = subprocess.Popen([
-        "ssh", "-i", key_path, "-p", "9922", "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",   ## /dev/null works on windows too, weird right?
-        ## because the devmode on the TV runs very old OpenSSH 6.1p1 from 2012, we have to enable weak cyphers
-        "-o", "HostKeyAlgorithms=+ssh-rsa", "-o", "PubkeyAcceptedKeyTypes=+ssh-rsa",
-        ## timeout in case something fails:
-        "-o", "ConnectTimeout=10",  ## the TV is off / wrong IP / firewalled (the connection never opens)
-        "-o", "BatchMode=yes",      ## we don't like keyboard-interactive auth in scripts (especially when we keep stdin open)
-        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",  ## the TV goes away mid-command (unplugged, sleep, wifi died)
-        "prisoner@" + tv_ip, command,
-    ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)  # stdin has to stay open, else that would cancel our luna-send-pub commands
-
-    ## failsafe if the ssh hangs despite all those cli params we have passed above (this step should not be needed)
-    ## we can simply block here, because the background thread keeps answering the TV while we wait
-    try:
-        ssh.wait(give_up_after)
-    except subprocess.TimeoutExpired:
-        ssh.kill()
-        sys.exit(f"the TV {tv_ip} did not finish our command in {give_up_after} s, giving up: {command}")
-
-    ## 255 = ssh itself gave up (not our command), print better error instead of returning an empty answer
-    if ssh.returncode == 255:
-        sys.exit(f"ssh could not talk to the TV {tv_ip}: {ssh.stderr.read().decode().strip()}")
-    return ssh.stdout.read().decode()
-
-## this will help us A LOT when someone tells us "it doesn't work"
-info_request = json.dumps({"keys": ["modelName", "otaId", "firmwareVersion", "sdkVersion"]})
-tv_info = json.loads(run_on_tv(f"/usr/bin/luna-send-pub -n 1 luna://com.webos.service.tv.systemproperty/getSystemInfo '{info_request}'") or "{}")
-print(f"the TV {tv_ip} is {tv_info.get('modelName')} (otaId {tv_info.get('otaId')}, "
-      f"firmware {tv_info.get('firmwareVersion')}, sdkVersion {tv_info.get('sdkVersion')})")
 
 
-sdk_version_text = tv_info.get("sdkVersion")
+## ------------------------ start of ssap boilerplate ------------------------
+## WebSocket client boilerplate to send and receive SSAP's JSON messages (so we don't need external websocket dependency)
+## greatly inspired by slopbro project made by throwaway96 https://github.com/throwaway96/slopbro/blob/main/slopbro.py
+class WebSocket:
+    def __init__(self, host, port=3001):
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.check_hostname = False      ## the TV uses a self-signed certificate
+        tls.verify_mode = ssl.CERT_NONE
+        self.sock = tls.wrap_socket(socket.create_connection((host, port), timeout=10), server_hostname=host)
+        self.reader = self.sock.makefile("rb")
+
+        ## a websocket starts as a normal HTTP request, which the TV answers with "101 Switching Protocols"
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(f"GET / HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+        status = self.reader.readline()
+        if not status.startswith(b"HTTP/1.1 101"):
+            raise OSError(f"the TV refused the websocket: {status!r}")
+        while self.reader.readline() not in (b"\r\n", b""):
+            pass  ## skip the rest of the response headers
+
+    def send(self, message):
+        self._send_frame(0x1, json.dumps(message).encode())
+
+    def receive(self, timeout):
+        """wait for the next JSON message from the TV"""
+        self.sock.settimeout(timeout)
+        while True:
+            byte0, byte1 = self._read(2)
+            opcode, length = byte0 & 0x0F, byte1 & 0x7F  ## the TV never masks its frames
+            if length == 126:
+                length = int.from_bytes(self._read(2), "big")
+            elif length == 127:
+                length = int.from_bytes(self._read(8), "big")
+            payload = self._read(length)
+            if opcode == 0x1:    ## text
+                return json.loads(payload)
+            if opcode == 0x8:    ## close (a 2 byte code, then the reason as text)
+                raise OSError(f"the TV closed the connection: {payload[2:].decode(errors='replace') or 'no reason given'}")
+            if opcode == 0x9:    ## ping -> answer with pong
+                self._send_frame(0xA, payload)
+
+    def _read(self, size):
+        data = self.reader.read(size)
+        if len(data) < size:
+            raise OSError("the TV closed the connection")
+        return data
+
+    def _send_frame(self, opcode, payload):
+        if len(payload) < 126:
+            header = bytes([0x80 | opcode, 0x80 | len(payload)])
+        else:  ## our messages are always shorter than 64 KB
+            header = bytes([0x80 | opcode, 0x80 | 126]) + len(payload).to_bytes(2, "big")
+        mask = os.urandom(4)  ## clients must XOR what they send with 4 random bytes
+        self.sock.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def close(self):
+        self.reader.close()
+        self.sock.close()
+
+    def __enter__(self):  ## so we can use "with WebSocket(...) as ws:" and it closes itself
+        return self
+
+    def __exit__(self, *error):
+        self.close()
+
+
+## SSAP manifest (this is not THAT manifest, just SSAP one)
+MANIFEST = {
+    "manifestVersion": 1,
+    "appVersion": "1.0",
+    "appId": "com.manifestbro",
+    "vendorId": "slada",
+    "localizedAppNames": {"": "manifestbro"},
+    "localizedVendorNames": {"": "slada"},
+    "permissions": [
+        "LAUNCH",
+        "CLOSE",
+        "READ_APP_STATUS",
+        "READ_INSTALLED_APPS",
+        "READ_RUNNING_APPS",
+    ],
+}
+
+## pair with the TV and get the client key
+def ssap_register(ws):
+    ws.send({"id": "register", "type": "register",
+             "payload": {"forcePairing": False, "pairingType": "PROMPT", "manifest": MANIFEST}})
+    while True:
+        msg = ws.receive(timeout=60)
+        payload = msg.get("payload") or {}
+        if msg.get("type") == "registered":
+            return
+        if msg.get("type") == "error":
+            raise OSError(msg.get("error") or "registration rejected")
+        if payload.get("pairingType"):
+            print("accept the pairing prompt on the TV ...", flush=True)
+
+def ssap_launch(ws, app_id, params):
+    ws.send({"id": "launch", "type": "request", "uri": "ssap://system.launcher/launch",
+             "payload": {"id": app_id, "params": params}})
+    while True:
+        msg = ws.receive(timeout=15)
+        if msg.get("id") == "launch":
+            if msg.get("type") == "error":
+                raise OSError("launch failed: " + json.dumps(msg))
+            return
+
+## ------------------------ end of ssap boilerplate ------------------------
+
+
+
+
+
+
+
+## this is the main part, where we will connect to the TV (TV will ask us if we want to allow the connection) and then we will launch our webapp in tinybrowser
+## (no need to store the key, we expect the user to run this script only once)
+print(f"connecting to the TV {tv_ip} over SSAP (wss://{tv_ip}:3001)")
 try:
-    sdk_version = tuple(int(part) for part in sdk_version_text.split("."))
-except (AttributeError, ValueError):
-    sdk_version = None  ## something is really wrong if we get here, but let's try to continue
-if sdk_version is not None:
-    if sdk_version < (11, 2, 0):  ## 11.0.0 and 11.1.0 are too old
-        print(red(f"your TV is not on 11.2.0 (it is on {sdk_version_text}), this won't work for sure, but trying anyway"))
-    elif sdk_version > (11, 2, 0):
-        print(orange(f"this sdkVersion {sdk_version_text} was not tested (expect it to be patched), trying anyway"))
-        
-
-
-## let the TV download the page, to find out if a firewall would be a problem (and not tinybrowser)
-print(f"checking that the TV can reach {page_url}")
-http_status = run_on_tv("curl -s -m 5 -o /dev/null -w %{http_code} " + page_url)  # prints 000 if it can't connect
-if http_status in ("000", ""):  ## 000 = curl could not connect, empty = curl didn't even run
-    sys.exit(f"no, the TV {tv_ip} could not connect to http://{my_ip}:{local_port}. Check your firewall settings on this computer (allow incoming {local_port}/TCP)")
-print(f"yes, the TV {tv_ip} can reach this computer on http://{my_ip}:{local_port}. Firewall allowed it")
-
-## tell the TV to open our super special page in its tinybrowser
-launch_request = json.dumps({"id": "com.webos.app.tinybrowser", "params": {"contentTarget": page_url}})
-launch_reply = run_on_tv(f"/usr/bin/luna-send-pub -n 1 luna://com.webos.applicationManager/launch '{launch_request}'")
-
-remove_key()  ## no more ssh, so no need to keep the key while we serve the page
-if '"errorText":"not exist"' in launch_reply:
-    sys.exit(f"ERROR: this TV doesn't have com.webos.app.tinybrowser :(. {launch_reply.strip()}")
-if '"returnValue":true' not in launch_reply:
-    sys.exit(f'I expected {{"returnValue":true}}. {launch_reply.strip()}')
+    with WebSocket(tv_ip) as ws:
+        ssap_register(ws)
+        print("registered")
+        print(f"launching tinybrowser -> {page_url}")
+        ssap_launch(ws, "com.webos.app.tinybrowser", {"contentTarget": page_url})
+except KeyboardInterrupt:
+    sys.exit("\ncancelled, bye")
 
 print(f"opened {page_url} on the TV via tinybrowser. CTRL+C to exit")
 try:
     ## the background thread does all the work now, we are just waiting here until the page says it is done
-    ## we wait in short steps instead of one endless wait, because an endless one would not allow CTRL+C on windows
     while not page_is_done.wait(0.5):
         pass
 except KeyboardInterrupt:

@@ -1,8 +1,8 @@
 @echo off
 rem a wrapper for windows users to easily run the python script just by double clicking this bat file
 
-rem it first tries to run manifestbro.py with system installed python 3.7+.
-rem if python 3.7+ is not installed on the system, it downloads and uses a portable version from the official python.org site.
+rem it first tries to run manifestbro.py with system installed python 3.8+.
+rem if python 3.8+ is not installed on the system, it downloads and uses a portable version from the official python.org site.
 rem elevates to admin to temporarily open 50000/TCP in the Windows firewall (it adds incomming firewall rule named "manifestbro")
 rem the firewall rule is removed when this script exits, even if you close the window or press ctrl+c (a hidden watchdog process takes care of that)
 
@@ -28,9 +28,9 @@ rem it will wait until this cmd.exe exits (which handles all the cases such as c
 rem the parent of this powershell process is the cmd.exe running this script
 powershell -NoProfile -Command "$cmd = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId; Start-Process powershell -WindowStyle Hidden -ArgumentList ('-NoProfile -Command Wait-Process -Id ' + $cmd + '; netsh advfirewall firewall delete rule name=manifestbro')"
 
-rem do we have python3.7+ on the system? If yes, let's use that one
+rem do we have python3.8+ on the system? If yes, let's use that one
 for %%P in (python py) do (
-    %%P -c "import sys; sys.exit(sys.version_info < (3, 7))" 2>nul && (
+    %%P -c "import sys; sys.exit(sys.version_info < (3, 8))" 2>nul && (
         %%P manifestbro.py %*
         goto end
     )
@@ -38,7 +38,7 @@ for %%P in (python py) do (
 
 rem otherwise download a portable python to the "python" folder next to the script, which the user can delete after the use by deleting the entire manifestbro folder. Becaue we don't want to install additional stuff to the users computer if we don't need to.
 if not exist python\python.exe (
-    echo Python 3.7+ not found. Downloading portable Python from python.org...
+    echo Python 3.8+ not found. Downloading portable Python from python.org...
     curl -fL -o python.zip https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip || goto failed
     powershell -NoProfile -Command "Expand-Archive -Force python.zip python" || goto failed
     del python.zip
