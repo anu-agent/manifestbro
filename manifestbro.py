@@ -134,6 +134,130 @@ except OSError as error:
 threading.Thread(target=http_server.serve_forever, daemon=True).start()
 
 
+
+
+## ------------------------ start of ssap boilerplate ------------------------
+## WebSocket client boilerplate to send and receive SSAP's JSON messages (so we don't need external websocket dependency)
+## greatly inspired by slopbro project made by throwaway96 https://github.com/throwaway96/slopbro/blob/main/slopbro.py
+class WebSocket:
+    def __init__(self, host, port=3001, timeout=10):
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.check_hostname = False      ## the TV uses a self-signed certificate
+        tls.verify_mode = ssl.CERT_NONE
+        self.sock = tls.wrap_socket(socket.create_connection((host, port), timeout=timeout), server_hostname=host)
+        self.reader = self.sock.makefile("rb")
+
+        ## a websocket starts as a normal HTTP request, which the TV answers with "101 Switching Protocols"
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(f"GET / HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+        status = self.reader.readline()
+        if not status.startswith(b"HTTP/1.1 101"):
+            raise OSError(f"the TV refused the websocket: {status!r}")
+        while self.reader.readline() not in (b"\r\n", b""):
+            pass  ## skip the rest of the response headers
+
+    def send(self, message):
+        self._send_frame(0x1, json.dumps(message).encode())
+
+    def receive(self, timeout):
+        """wait for the next JSON message from the TV"""
+        self.sock.settimeout(timeout)
+        while True:
+            byte0, byte1 = self._read(2)
+            opcode, length = byte0 & 0x0F, byte1 & 0x7F  ## the TV never masks its frames
+            if length == 126:
+                length = int.from_bytes(self._read(2), "big")
+            elif length == 127:
+                length = int.from_bytes(self._read(8), "big")
+            payload = self._read(length)
+            if opcode == 0x1:    ## text
+                return json.loads(payload)
+            if opcode == 0x8:    ## close (a 2 byte code, then the reason as text)
+                raise OSError(f"the TV closed the connection: {payload[2:].decode(errors='replace') or 'no reason given'}")
+            if opcode == 0x9:    ## ping -> answer with pong
+                self._send_frame(0xA, payload)
+
+    def _read(self, size):
+        data = self.reader.read(size)
+        if len(data) < size:
+            raise OSError("the TV closed the connection")
+        return data
+
+    def _send_frame(self, opcode, payload):
+        if len(payload) < 126:
+            header = bytes([0x80 | opcode, 0x80 | len(payload)])
+        else:  ## our messages are always shorter than 64 KB
+            header = bytes([0x80 | opcode, 0x80 | 126]) + len(payload).to_bytes(2, "big")
+        mask = os.urandom(4)  ## clients must XOR what they send with 4 random bytes
+        self.sock.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def close(self):
+        self.reader.close()
+        self.sock.close()
+
+    def __enter__(self):  ## so we can use "with WebSocket(...) as ws:" and it closes itself
+        return self
+
+    def __exit__(self, *error):
+        self.close()
+
+
+## SSAP manifest (this is not THAT manifest, just SSAP one)
+MANIFEST = {
+    "manifestVersion": 1,
+    "appVersion": "1.0",
+    "appId": "com.manifestbro",
+    "vendorId": "slada",
+    "localizedAppNames": {"": "manifestbro"},
+    "localizedVendorNames": {"": "slada"},
+    "permissions": [
+        "LAUNCH",
+        "CLOSE",
+        "READ_APP_STATUS",
+        "READ_INSTALLED_APPS",
+        "READ_RUNNING_APPS",
+    ],
+}
+
+## ask the TV for its webOS version
+def ssap_hello(ws, timeout=10):
+    ws.send({"type": "hello", "payload": {}})
+    while True:
+        msg = ws.receive(timeout=timeout)
+        if msg.get("type") == "hello":
+            # print(gray(f"hello response: {json.dumps(msg, indent=2)}"))
+            return (msg.get("payload") or {}).get("deviceOSReleaseVersion", None)
+
+## pair with the TV and get the client key
+def ssap_register(ws):
+    ws.send({"id": "register", "type": "register",
+             "payload": {"forcePairing": False, "pairingType": "PROMPT", "manifest": MANIFEST}})
+    while True:
+        msg = ws.receive(timeout=60)
+        payload = msg.get("payload") or {}
+        if msg.get("type") == "registered":
+            return
+        if msg.get("type") == "error":
+            raise OSError(msg.get("error") or "registration rejected")
+        if payload.get("pairingType"):
+            print("accept the pairing prompt on the TV ...", flush=True)
+
+def ssap_launch(ws, app_id, params):
+    ws.send({"id": "launch", "type": "request", "uri": "ssap://system.launcher/launch",
+             "payload": {"id": app_id, "params": params}})
+    while True:
+        msg = ws.receive(timeout=15)
+        if msg.get("id") == "launch":
+            if msg.get("type") == "error":
+                print(red(f"the TV refused to launch {app_id}: {msg.get('error') or 'no reason given'}"))
+                sys.exit(json.dumps(msg))
+            return
+
+## ------------------------ end of ssap boilerplate ------------------------
+
+
+
 ## tell the user a friendly name of the TVs to tell which is which (from UPnP description)
 def tv_name(description_url):
     try:
@@ -142,12 +266,33 @@ def tv_name(description_url):
     except Exception:
         return "unknown TV"  ## only for display, never mind
 
+## fetch webos version using SSAP hello (which doesn't require pairing prompt)
+## works even on webOS 1.4.0
+def tv_version(ip):
+    try:
+        with WebSocket(ip, timeout=4) as ws:
+            return ssap_hello(ws, timeout=4)
+    except Exception:
+        return None  ## it will fail if the TV is in "Active Standby"
+
+def describe_tv(ip, description_url, descriptions):
+    name, version = tv_name(description_url), tv_version(ip)
+    descriptions[ip] = f"{name} ({ip}, webOS {version})" if version else f"{name} ({ip})"
+
 ## list fount TVs and let the user pick one (if there is only one, the user just has to press enter)
 def choose_tv(found_tvs):
     ips = sorted(found_tvs, key=socket.inet_aton)  ## sorted, so the numbers stay the same between runs
     print(f"found {len(ips)} TV{'s' if len(ips) > 1 else ''}:")
+    
+    ## save some miliseconds by asking all the TVs at the same time
+    descriptions = {}
+    askers = [threading.Thread(target=describe_tv, args=(ip, found_tvs[ip], descriptions)) for ip in ips]
+    for asker in askers:
+        asker.start()
+    for asker in askers:
+        asker.join()
     for number, ip in enumerate(ips, 1):
-        print(f"  {number}) {tv_name(found_tvs[ip])} ({ip})")
+        print(f"  {number}) {descriptions.get(ip, ip)}")
     try:
         if len(ips) == 1:
             input("press enter to continue (CTRL+C to quit) ")
@@ -229,129 +374,6 @@ else:
     my_ip = udp_faker.getsockname()[0]
     print(f"my IP to connect to {tv_ip} is {my_ip}")
 page_url = f"http://{my_ip}:{local_port}/index.html"
-
-
-
-## ------------------------ start of ssap boilerplate ------------------------
-## WebSocket client boilerplate to send and receive SSAP's JSON messages (so we don't need external websocket dependency)
-## greatly inspired by slopbro project made by throwaway96 https://github.com/throwaway96/slopbro/blob/main/slopbro.py
-class WebSocket:
-    def __init__(self, host, port=3001):
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        tls.check_hostname = False      ## the TV uses a self-signed certificate
-        tls.verify_mode = ssl.CERT_NONE
-        self.sock = tls.wrap_socket(socket.create_connection((host, port), timeout=10), server_hostname=host)
-        self.reader = self.sock.makefile("rb")
-
-        ## a websocket starts as a normal HTTP request, which the TV answers with "101 Switching Protocols"
-        key = base64.b64encode(os.urandom(16)).decode()
-        self.sock.sendall(f"GET / HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                          f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
-        status = self.reader.readline()
-        if not status.startswith(b"HTTP/1.1 101"):
-            raise OSError(f"the TV refused the websocket: {status!r}")
-        while self.reader.readline() not in (b"\r\n", b""):
-            pass  ## skip the rest of the response headers
-
-    def send(self, message):
-        self._send_frame(0x1, json.dumps(message).encode())
-
-    def receive(self, timeout):
-        """wait for the next JSON message from the TV"""
-        self.sock.settimeout(timeout)
-        while True:
-            byte0, byte1 = self._read(2)
-            opcode, length = byte0 & 0x0F, byte1 & 0x7F  ## the TV never masks its frames
-            if length == 126:
-                length = int.from_bytes(self._read(2), "big")
-            elif length == 127:
-                length = int.from_bytes(self._read(8), "big")
-            payload = self._read(length)
-            if opcode == 0x1:    ## text
-                return json.loads(payload)
-            if opcode == 0x8:    ## close (a 2 byte code, then the reason as text)
-                raise OSError(f"the TV closed the connection: {payload[2:].decode(errors='replace') or 'no reason given'}")
-            if opcode == 0x9:    ## ping -> answer with pong
-                self._send_frame(0xA, payload)
-
-    def _read(self, size):
-        data = self.reader.read(size)
-        if len(data) < size:
-            raise OSError("the TV closed the connection")
-        return data
-
-    def _send_frame(self, opcode, payload):
-        if len(payload) < 126:
-            header = bytes([0x80 | opcode, 0x80 | len(payload)])
-        else:  ## our messages are always shorter than 64 KB
-            header = bytes([0x80 | opcode, 0x80 | 126]) + len(payload).to_bytes(2, "big")
-        mask = os.urandom(4)  ## clients must XOR what they send with 4 random bytes
-        self.sock.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
-
-    def close(self):
-        self.reader.close()
-        self.sock.close()
-
-    def __enter__(self):  ## so we can use "with WebSocket(...) as ws:" and it closes itself
-        return self
-
-    def __exit__(self, *error):
-        self.close()
-
-
-## SSAP manifest (this is not THAT manifest, just SSAP one)
-MANIFEST = {
-    "manifestVersion": 1,
-    "appVersion": "1.0",
-    "appId": "com.manifestbro",
-    "vendorId": "slada",
-    "localizedAppNames": {"": "manifestbro"},
-    "localizedVendorNames": {"": "slada"},
-    "permissions": [
-        "LAUNCH",
-        "CLOSE",
-        "READ_APP_STATUS",
-        "READ_INSTALLED_APPS",
-        "READ_RUNNING_APPS",
-    ],
-}
-
-## ask the TV for its webOS version
-def ssap_hello(ws):
-    ws.send({"type": "hello", "payload": {}})
-    while True:
-        msg = ws.receive(timeout=10)
-        if msg.get("type") == "hello":
-            # print(gray(f"hello response: {json.dumps(msg, indent=2)}"))
-            return (msg.get("payload") or {}).get("deviceOSReleaseVersion", None)
-
-## pair with the TV and get the client key
-def ssap_register(ws):
-    ws.send({"id": "register", "type": "register",
-             "payload": {"forcePairing": False, "pairingType": "PROMPT", "manifest": MANIFEST}})
-    while True:
-        msg = ws.receive(timeout=60)
-        payload = msg.get("payload") or {}
-        if msg.get("type") == "registered":
-            return
-        if msg.get("type") == "error":
-            raise OSError(msg.get("error") or "registration rejected")
-        if payload.get("pairingType"):
-            print("accept the pairing prompt on the TV ...", flush=True)
-
-def ssap_launch(ws, app_id, params):
-    ws.send({"id": "launch", "type": "request", "uri": "ssap://system.launcher/launch",
-             "payload": {"id": app_id, "params": params}})
-    while True:
-        msg = ws.receive(timeout=15)
-        if msg.get("id") == "launch":
-            if msg.get("type") == "error":
-                print(red(f"the TV refused to launch {app_id}: {msg.get('error') or 'no reason given'}"))
-                sys.exit(json.dumps(msg))
-            return
-
-## ------------------------ end of ssap boilerplate ------------------------
-
 
 
 

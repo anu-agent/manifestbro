@@ -230,7 +230,7 @@ async function run() {
 	}
 	const firmwareVersionParts = String(tvInfo.firmwareVersion ?? '').split('.').map(Number);
 	if (tvInfo.firmwareVersion && firmwareVersionParts.every(Number.isInteger)) {
-		if (compareVersion(firmwareVersionParts, [4, 60, 92]) >= 0)  // firmware 04.60.92 (webos 7.6.0-1902) is patched. We have to check by firmware version, because webos 7.6.0-1901 works, but webos 7.6.0-1902 doesn't
+		if (compareVersion(firmwareVersionParts, [4, 60, 92]) >= 0 && compareVersion(firmwareVersionParts, [5, 0, 0]) < 0)  // firmware 04.60.92 (webos 7.6.0-1902) is patched. We have to check by firmware version, because webos 7.6.0-1901 works, but webos 7.6.0-1902 doesn't
 			log(`your TV is on firmware ${tvInfo.firmwareVersion}, which is patched and won't work, but trying anyway`, '#ff6b6b');
 	}
 
