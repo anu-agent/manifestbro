@@ -242,33 +242,59 @@ async function run() {
 	await download('hbc.ipk', 'assets');
 	await download('telnetd', 'assets');
 	// await download('debug', 'assets'); // create  empty file `webroot/assets/debug` and uncomment this line to enable temporary telnetd root shell in autoroot.sh
+
+	// fix previous failed attempts
+	// fixes error "Skipping already loaded manifest </media/internal/downloads/./install.manifest.json>"
+	log("removing previously set manifests");
+	await call('luna://com.webos.service.bus/removeManifestsDir', {
+		prefix: '/media/internal/downloads',
+		dirpath: '.'
+	});
+	
+
 	log('"Not all manifests were loaded" message below is expected')
 	const add = await call('luna://com.webos.service.bus/addManifestsDir', {
 		prefix: '/media/internal/downloads',
 		dirpath: '.'
 	});
-	log('"com.manifestbro.installer is not running" message below is expected')
-	const trigger = await call('luna://com.manifestbro.installer/test', {});
 
-	log("waiting for root (timeout 60s)");
-	let rooted = false;
-	for (let attempt = 0; attempt < 120; attempt++) {
-		await sleep(500);
-		const root = await call('luna://org.webosbrew.hbchannel.service/checkRoot', {}, false)
-		.catch(() => ({}));
-		if (root.returnValue === true) {
-		rooted = true;
-		break;
-		}
+
+	log('"com.manifestbro.installer is not running" message below is expected')
+	try {
+		call('luna://com.manifestbro.installer/test', {});  // not awaiting the result on purpose, else on older webos this may be waiting there till timeout and cleanup would not run if the user reboots their TV sooner
+	} catch (error) {
+		// on some webOS versions (like 7.6.0) the bus doesn't reply and we get here. Catch it, so the cleanup below runs
 	}
 
-	log(rooted ? 'rooted: YES' : 'rooted: NO (timed out after 60s)');
+	// 1 second should be enough to start the autoroot script
+	// the wait is short on purpose, so people won't reboot their TV before the cleanup runs
+	await sleep(1000);
 
-	log('clean up')
+	log('running clean up')
 	const remove = await call('luna://com.webos.service.bus/removeManifestsDir', {
 		prefix: '/media/internal/downloads',
 		dirpath: '.'
 	});
+
+	// on older webos root works only after reboot
+	// (11.2.0 is not where this changes exactly)
+	const root = await call('luna://org.webosbrew.hbchannel.service/checkRoot', {}, false)
+	if (tvInfo.sdkVersion && sdkParts.every(Number.isInteger) && compareVersion(sdkParts, [11, 2, 0]) >= 0) {
+		log("waiting for root (timeout 15s)");
+		let rooted = false;
+		for (let attempt = 0; attempt < 30; attempt++) {
+			await sleep(500);
+			const root = await call('luna://org.webosbrew.hbchannel.service/checkRoot', {}, false)
+			.catch(() => ({}));
+			if (root.returnValue === true) {
+			rooted = true;
+			break;
+			}
+		}
+		log(rooted ? 'rooted: YES' : 'rooted: maybe? (you may need to reboot)');
+	}
+	log('done')
+
 
 	// let every queued log reach the server before asking it to shut down
 	await logQueue;
