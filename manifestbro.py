@@ -81,6 +81,12 @@ sys.stdout.reconfigure(errors="replace")
 def gray(text):
     return f"\033[90m{text}\033[0m"
 
+def orange(text):
+    return f"\033[38;5;208m{text}\033[0m"
+
+def red(text):
+    return f"\033[31m{text}\033[0m"
+
 
 ## configure static fileserver (serving from webroot folder next to this python file)
 webroot = os.path.join(script_dir, "webroot")
@@ -310,6 +316,15 @@ MANIFEST = {
     ],
 }
 
+## ask the TV for its webOS version
+def ssap_hello(ws):
+    ws.send({"type": "hello", "payload": {}})
+    while True:
+        msg = ws.receive(timeout=10)
+        if msg.get("type") == "hello":
+            # print(gray(f"hello response: {json.dumps(msg, indent=2)}"))
+            return (msg.get("payload") or {}).get("deviceOSReleaseVersion", None)
+
 ## pair with the TV and get the client key
 def ssap_register(ws):
     ws.send({"id": "register", "type": "register",
@@ -331,7 +346,8 @@ def ssap_launch(ws, app_id, params):
         msg = ws.receive(timeout=15)
         if msg.get("id") == "launch":
             if msg.get("type") == "error":
-                raise OSError("launch failed: " + json.dumps(msg))
+                print(red(f"the TV refused to launch {app_id}: {msg.get('error') or 'no reason given'}"))
+                sys.exit(json.dumps(msg))
             return
 
 ## ------------------------ end of ssap boilerplate ------------------------
@@ -340,6 +356,10 @@ def ssap_launch(ws, app_id, params):
 
 
 
+## convert to comparable version
+## so something like "if (11, 0) <= version_number(webos_version) < (11, 2):" works
+def version_number(version):
+    return tuple(int(part) for part in re.findall(r"\d+", version))
 
 
 ## this is the main part, where we will connect to the TV (TV will ask us if we want to allow the connection) and then we will launch our webapp in tinybrowser
@@ -347,14 +367,29 @@ def ssap_launch(ws, app_id, params):
 print(f"connecting to the TV {tv_ip} over SSAP (wss://{tv_ip}:3001)")
 try:
     with WebSocket(tv_ip) as ws:
+        webos_version = ssap_hello(ws)
+        print(f"the TV runs webOS {webos_version}")
+
+        if webos_version is None:
+            sys.exit("could not detect the webOS version")
+        if webos_version == "7.6.0":
+            print(orange("you are on 7.6.0, if you are running firmware version 04.60.92+, this won't work"))
+        
         ssap_register(ws)
         print("registered")
-        print(f"launching tinybrowser -> {page_url}")
-        ssap_launch(ws, "com.webos.app.tinybrowser", {"contentTarget": page_url})
+
+        if version_number(webos_version) < (11, 2):
+            app_name, app_id, params = "voiceweb", "com.webos.app.voiceweb", {"source": "manifestbro", "URL": page_url}
+        else:
+            app_name, app_id, params = "tinybrowser", "com.webos.app.tinybrowser", {"contentTarget": page_url}
+
+        print(f"launching {app_name} -> {page_url}")
+        ssap_launch(ws, app_id, params)
+        print(f"opened {page_url} on the TV via {app_name}. CTRL+C to exit")
+
 except KeyboardInterrupt:
     sys.exit("\ncancelled, bye")
 
-print(f"opened {page_url} on the TV via tinybrowser. CTRL+C to exit")
 try:
     ## the background thread does all the work now, we are just waiting here until the page says it is done
     while not page_is_done.wait(0.5):
