@@ -217,6 +217,7 @@ MANIFEST = {
         "READ_APP_STATUS",
         "READ_INSTALLED_APPS",
         "READ_RUNNING_APPS",
+        "READ_SETTINGS",
     ],
 }
 
@@ -242,6 +243,20 @@ def ssap_register(ws):
             raise OSError(msg.get("error") or "registration rejected")
         if payload.get("pairingType"):
             print("accept the pairing prompt on the TV ...", flush=True)
+
+## ask the TV for its firmware version (which is NOT the same thing as the webOS version)
+def ssap_firmware_version(ws):
+    ws.send({"id": "firmware", "type": "request", "uri": "ssap://config/getConfigs",
+             "payload": {"configNames": ["tv.nyx.firmwareVersion"]}})
+    while True:
+        msg = ws.receive(timeout=15)
+        if msg.get("id") != "firmware":
+            continue
+        payload = msg.get("payload") or {}
+        version = (payload.get("configs") or {}).get("tv.nyx.firmwareVersion")
+        if not version:
+            print(orange(f"could not read the firmware version: {msg.get('error') or json.dumps(payload)}"))
+        return version
 
 def ssap_launch(ws, app_id, params):
     ws.send({"id": "launch", "type": "request", "uri": "ssap://system.launcher/launch",
@@ -391,14 +406,19 @@ try:
     with WebSocket(tv_ip) as ws:
         webos_version = ssap_hello(ws)
         print(f"the TV runs webOS {webos_version}")
+        
+        ssap_register(ws)
+        print("registered")
+
+        firmware_version = ssap_firmware_version(ws)
+        if firmware_version:
+            print(f"the TV runs firmware {firmware_version}")
 
         if webos_version is None:
             sys.exit("could not detect the webOS version")
         if webos_version == "7.6.0":
-            print(orange("you are on 7.6.0, if you are running firmware version 04.60.92+, this won't work"))
-        
-        ssap_register(ws)
-        print("registered")
+            if firmware_version is not None and version_number(firmware_version) >= (4, 60, 92):
+                print(red(f"you are on webos 7.6.0 running firmware version {firmware_version}, this won't work for sure, but trying anyway"))
 
         if version_number(webos_version) < (11, 2):
             app_name, app_id, params = "voiceweb", "com.webos.app.voiceweb", {"source": "manifestbro", "URL": page_url}
