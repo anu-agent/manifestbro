@@ -1,13 +1,24 @@
-# manifestbro
+# manifestbro + flipperbro
 
 the bros save the day again
 
 
-## prerequisites
+## prerequisites for manifestbro
 
-- webos 5.3.0 to webos 11.2.0. Doesn't work with webos 7.6.0-1902 (firmware 04.60.92).
+- webos 5.3.0 to webos 11.2.0. Doesn't work with webos 7.6.0-1902 (firmware 04.60.92)
+- devmode NOT required
 - windows, linux, mac or android computer
-- TV connected to the same local network as your computer. 
+- TV connected to the same local network as your computer
+- the script automatically selects the correct method
+
+## prerequisites flipperbro
+
+- requires webos 7.6.0-1902 (firmware 04.60.92).
+- setup [devmode](https://webostv.developer.lge.com/develop/getting-started/developer-mode-app) + enable keyserver in devmode app on the TV + keep devmode app open
+- windows, linux, mac or android computer
+- TV connected to the same local network as your computer
+- ssh command available on the system (should be already included on windows 10/11, mac, linux. If on android (termux) run `pkg install -y openssh` ).
+- the script automatically selects the correct method
 
 
 ## usage (windows)
@@ -24,7 +35,7 @@ If you have python 3.8+ installed on the system, it will use your system python,
 install termux from f-droid and not from google play store, then
 
 ```bash
-pkg install -y python git
+pkg install -y python git openssh   # openssh is needed only for flipperbro
 git clone https://github.com/slatinsky/manifestbro.git
 cd manifestbro
 python3 manifestbro.py
@@ -43,6 +54,10 @@ python3 manifestbro.py
 ```
 
 then accept a pairing prompt on your TV. That's all.
+
+## logs
+
+the script will put logs into `logs/` folder
 
 
 ## how it works

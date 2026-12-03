@@ -2,3 +2,7 @@ python/
 python.zip
 hbc.ipk
 telnetd
+webroot/assets/flipperbro/flipper
+*.key
+__pycache__
+logs/

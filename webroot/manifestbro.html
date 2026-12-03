@@ -1,0 +1,384 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>manifestbro</title>
+<style>
+	html {
+		height: 100%
+	}
+
+	body {
+		background: #000;
+		color: #fff;
+		font: 24px/1.5 system-ui;
+		margin: 0;
+		padding: 2rem;
+		box-sizing: border-box;
+		height: 100%;
+		display: flex;
+		flex-direction: column
+	}
+
+	#tvinfo {
+		white-space: pre-wrap;
+		color: #7ff;
+		margin-bottom: 1rem;
+	}
+
+	#status {
+		font-size: 2rem;
+		font-weight: bold;
+		min-height: 3rem;
+		margin-bottom: 1rem;
+	}
+
+	#log {
+		flex: 1 1 auto;
+		min-height: 0;
+		overflow-y: auto;
+	}
+
+	#log .time {
+		color: gray;
+	}
+</style>
+<h1>manifestbro</h1>
+<div id="tvinfo"></div>
+<div id="status"></div>
+<div id="log"></div>
+
+<script>
+	const tvinfoDiv = document.getElementById('tvinfo');
+	const statusDiv = document.getElementById('status');
+	const logDiv = document.getElementById('log');
+
+	// the big line on top of the screen tells the user what phase we are in
+	function setStatus(text, color) {
+		statusDiv.textContent = text;
+		statusDiv.style.color = color || '';
+	}
+
+	setStatus('getting ready...', '#69ddff');
+
+	// queue logs (using promise chain trick), so they arrive back in the correct order
+	let logQueue = Promise.resolve();
+
+	function log(message, color) {
+		// Send strings as they are; turn anything else (objects, arrays, numbers) into JSON
+		const messageStr = typeof message === 'string'
+			? message
+			: JSON.stringify(message);
+
+		// current local time as HH:MM:SS.mmm
+		const time = new Date().toLocaleTimeString([], {
+			hourCycle: 'h23',
+			hour: '2-digit',
+			minute: '2-digit',
+			second: '2-digit',
+			fractionalSecondDigits: 3,
+		});
+
+		// append to log (timestamps gray)
+		const logEntry = document.createElement('div');
+		if (color) logEntry.style.color = color;  // color the message (the timestamp stays gray)
+		const timeSpan = document.createElement('span');
+		timeSpan.className = 'time';
+		timeSpan.textContent = time;
+		logEntry.appendChild(timeSpan);
+		logEntry.appendChild(document.createTextNode(` ${messageStr}`));
+		logDiv.appendChild(logEntry);
+		logDiv.scrollTop = logDiv.scrollHeight;
+
+
+		// also log back to the server, after whatever was logged before it
+		const url = '/log?m=' + encodeURIComponent(messageStr);
+
+		// Logging should never break the app, so ignore any network errors. The catch
+		// also keeps the chain resolved, so one failed request does not block the rest.
+		logQueue = logQueue.then(() => fetch(url)).catch(() => { });
+		return logQueue;
+	}
+
+
+	const base = location.href.slice(0, location.href.lastIndexOf('/') + 1);
+	const bridge = () => new (window.webOSServiceBridge || window.PalmServiceBridge)();
+	function call(uri, data, printLog = true) {
+		return new Promise((resolve, reject) => {
+			const b = bridge();
+			let done = false;
+			b.onservicecallback = m => {
+				if (done)
+					return;
+				done = true;
+				try {
+					const j = JSON.parse(m);
+					if (printLog) log(uri + ' => ' + JSON.stringify(j));
+					resolve(j);
+				} catch (e) {
+					if (printLog) log(uri + ' raw => ' + m);
+					resolve({ raw: m });
+				}
+			};
+			setTimeout(() => {
+				if (!done) {
+					done = true;
+					reject(new Error(uri + ' timeout'));
+				}
+			}, 12000);
+			b.call(uri, JSON.stringify(data || {}));
+		});
+	}
+
+	async function download(file, dir) {
+		const url = base + dir + '/' + file;
+		log('downloading ' + file);
+
+		// is the file really on the computer? the TV's downloadmanager would happily
+		// "download" our 404 error page and tell us it completed just fine
+		const head = await fetch(url, { method: 'HEAD', cache: 'no-store' })
+			.catch(error => { throw new Error('download failed: ' + file + ' is not reachable: ' + error.message); });
+		if (!head.ok)
+			throw new Error('download failed: ' + file + ' => HTTP ' + head.status);
+
+		return new Promise((resolve, reject) => {
+			const b = bridge();
+			let settled = false;
+			let ticket = null;
+			b.onservicecallback = message => {
+				if (settled)
+					return;
+				let response;
+				try {
+					response = JSON.parse(message);
+				} catch (error) {
+					settled = true;
+					return reject(new Error('download response parse error: ' + message));
+				}
+				if (response.ticket != null)
+					ticket = response.ticket;  // the download manager names every download by ticket - remember ours so the cleanup can make it delete the file
+				if (response.returnValue === false) {
+					settled = true;
+					return reject(new Error('download failed: ' + JSON.stringify(response)));
+				}
+				if (response.completed === true) {
+					settled = true;
+					// "completed" can still mean the TV saved an error page, so check the HTTP code if we got one
+					const status = response.httpStatus || response.completionStatusCode;
+					if (typeof status === 'number' && status >= 400)
+						return reject(new Error('download failed: ' + file + ' => HTTP ' + status));
+					log('downloaded ' + file);
+					return resolve(ticket);
+				}
+				if (response.aborted === true || response.interrupted === true) {
+					settled = true;
+					return reject(new Error('download incomplete: ' + JSON.stringify(response)));
+				}
+				if (typeof response.amountReceived === 'number' && typeof response.amountTotal === 'number') {
+					// log('downloading ' + file + ' ' + Math.round(response.amountReceived * 100 / response.amountTotal) + '%');
+				}
+			};
+			setTimeout(() => {
+				if (!settled) {
+					settled = true;
+					reject(new Error('download timeout: ' + file));
+				}
+			}, 30000);
+			b.call('luna://com.webos.service.downloadmanager/download', JSON.stringify({
+				target: url,
+				targetDir: '/media/internal/downloads',
+				targetFilename: file,
+				subscribe: true
+			}));
+		});
+	}
+
+
+	// connectivity check via fetch
+	async function isReachable(url, timeoutMs = 5000) {
+		const timeout = new Promise((_, reject) =>
+			setTimeout(() => reject(new Error('timeout')), timeoutMs));
+		try {
+			const res = await Promise.race([
+				fetch(url, { method: 'HEAD', cache: 'no-store' }),
+				timeout
+			]);
+			if (!res.ok)
+				log(url + ' => HTTP ' + res.status);
+			return res.ok;   // true only for 2XX
+		} catch (e) {
+			log(url + ' unreachable: ' + e.message);
+			return false;    // network error, timeout or CORS block
+		}
+	}
+
+	// awaitable sleep function
+	function sleep(ms) {
+		return new Promise(resolve => setTimeout(resolve, ms));
+	}
+
+	// semver comparison function
+	function compareVersion(a, b) {
+		for (let i = 0; i < Math.max(a.length, b.length); i++) {
+			const diff = (a[i] || 0) - (b[i] || 0);
+			if (diff) return diff;
+		}
+		return 0;
+	}
+
+	// ask the launcher whether the installer (running on the TV) has reported
+	// itself yet - it pings the launcher the moment it starts as root, and once
+	// more with its exit code when it is done
+	async function rootReport() {
+		try {
+			return await (await fetch('rooted?x=' + Date.now(), { cache: 'no-store' })).json();
+		} catch (e) {
+			return { rooted: false, uid: null, rc: null };
+		}
+	}
+
+	// ask the download manager to delete the files it saved for us (a web page
+	// has no file access of its own, so its own downloads are the only ones it
+	// can make it remove). the installer already deletes them when it got root -
+	// this is for the runs where it never did
+	async function deleteDownloads(tickets) {
+		for (const ticket of tickets)
+			if (ticket != null)
+				await call('luna://com.webos.service.downloadmanager/deleteDownloadedFile', { ticket }).catch(() => { });
+	}
+
+	async function run() {
+		log("getting TV info")
+		const tvInfo = await call(
+			'luna://com.webos.service.tv.systemproperty/getSystemInfo',
+			{ keys: ['modelName', 'otaId', 'firmwareVersion', 'sdkVersion'] }, false
+		).catch(() => ({}));
+		let tvInfoHuman = `${tvInfo.modelName ?? '?'} (otaId ${tvInfo.otaId ?? '?'}, ` +
+			`firmware ${tvInfo.firmwareVersion ?? '?'}, sdkVersion ${tvInfo.sdkVersion ?? '?'})`;
+		tvinfoDiv.textContent = tvInfoHuman;
+		log(tvInfoHuman)
+
+		if (!(await isReachable(base))) {
+			log('your computer is not reachable at ' + base + ' (check your firewall settings)');
+			return;
+		}
+		else {
+			log('your computer is reachable at ' + base);
+		}
+
+		// warn if the TV's sdkVersion is not compatible with this method
+		const sdkParts = String(tvInfo.sdkVersion ?? '').split('.').map(Number);
+		if (tvInfo.sdkVersion && sdkParts.every(Number.isInteger)) {
+			// log(JSON.stringify(sdkParts))
+			if (compareVersion(sdkParts, [5, 3, 0]) < 0)  // webos below 5.3.0 doesn't have voiceweb
+				log(`your TV is not on 5.3.0-11.2.0 (it is on ${tvInfo.sdkVersion}), this won't work for sure, but trying anyway`, '#ff6b6b');
+			if (compareVersion(sdkParts, [11, 2, 0]) > 0)  // the latest now is 11.2.0
+				log(`this sdkVersion ${tvInfo.sdkVersion} was not tested (expect it to be patched), trying anyway`, 'orange');
+		}
+		const firmwareVersionParts = String(tvInfo.firmwareVersion ?? '').split('.').map(Number);
+		if (tvInfo.firmwareVersion && firmwareVersionParts.every(Number.isInteger)) {
+			if (compareVersion(firmwareVersionParts, [4, 60, 92]) >= 0 && compareVersion(firmwareVersionParts, [5, 0, 0]) < 0)  // firmware 04.60.92 (webos 7.6.0-1902) is patched. We have to check by firmware version, because webos 7.6.0-1901 works, but webos 7.6.0-1902 doesn't
+				log(`your TV is on firmware ${tvInfo.firmwareVersion}, which is patched and won't work, but trying anyway`, '#ff6b6b');
+		}
+
+		setStatus('downloading the files...', '#69ddff');
+		log("downloading files")
+		const tickets = [];
+		tickets.push(await download('install.manifest.json', 'assets/manifestbro'));
+		tickets.push(await download('install.service', 'assets/manifestbro'));
+		tickets.push(await download('install-hbchannel.sh', 'assets/manifestbro'));  // the launcher serves it with its address already filled in
+		tickets.push(await download('autoroot.sh', 'assets/manifestbro'));
+		tickets.push(await download('hbc.ipk', 'assets'));
+		tickets.push(await download('telnetd', 'assets'));
+		// await download('debug', 'assets'); // create  empty file `webroot/assets/debug` and uncomment this line to enable temporary telnetd root shell in autoroot.sh
+
+		// fix previous failed attempts
+		// fixes error "Skipping already loaded manifest </media/internal/downloads/./install.manifest.json>"
+		log("removing previously set manifests");
+		await call('luna://com.webos.service.bus/removeManifestsDir', {
+			prefix: '/media/internal/downloads',
+			dirpath: '.'
+		});
+
+
+		setStatus('registering the installer...', '#69ddff');
+		log('"Not all manifests were loaded" message below is expected')
+		await call('luna://com.webos.service.bus/addManifestsDir', {
+			prefix: '/media/internal/downloads',
+			dirpath: '.'
+		});
+
+
+		setStatus('starting the installer...', '#69ddff');
+		log('"com.manifestbro.installer is not running" message below is expected')
+		// this call makes the bus spawn the installer; the reply is worthless (on
+		// some webos versions it never even arrives), so don't wait for it
+		call('luna://com.manifestbro.installer/test', {}).catch(() => { });
+
+		// the installer reports to the launcher the moment it starts - that alone
+		// proves root, because the manifest exploit runs it as root. asking the
+		// homebrew channel's checkRoot instead would be useless here: it needs the
+		// homebrew channel installed first, and on many versions root also only
+		// works after a reboot.
+		setStatus('waiting for root... (timeout 10 seconds)', '#69ddff');
+		log('waiting for the installer to report root')
+		let report = { rooted: false, uid: null, rc: null };
+		// the report normally lands within ~2s of the spawn, so don't make a
+		// patched TV wait long: the sooner we give up, the sooner the cleanup runs
+		for (let attempt = 0; attempt < 5 && !report.rooted && report.uid === null; attempt++) {  // up to ~10s
+			if (attempt) await sleep(2000);  // check first, wait only while there is nothing to report yet
+			report = await rootReport();
+		}
+
+		// the manifest registration was only needed to spawn the installer - the
+		// spawned process keeps running without it, so clean up now that the
+		// spawn either reported itself or never will
+		log('running clean up')
+		await call('luna://com.webos.service.bus/removeManifestsDir', {
+			prefix: '/media/internal/downloads',
+			dirpath: '.'
+		});
+
+		if (!report.rooted) {
+			setStatus('did not get root', '#ff7474');
+			log(report.uid !== null
+				? `the installer ran as uid ${report.uid} instead of root - this TV is patched against the manifest exploit`
+				: 'the installer never reported back - the exploit did not work on this TV', '#ff7474');
+			log('removing the downloaded files')
+			await deleteDownloads(tickets);
+			log('done')
+			await logQueue;
+			fetch('/exit').catch(() => { });
+			return;
+		}
+		setStatus('ROOTED!', '#7dff9b');
+		log('We are ROOT!', '#7dff9b');
+
+		// root is ours; now wait for the installer to finish (installing the
+		// homebrew channel can take a few minutes, with retries on failure)
+		setStatus('installing the homebrew channel - do not turn the TV off (timeout 5 minutes)', '#7dff9b');
+		log('waiting for the the homebrew channel installer to finish')
+		let rc = null;
+		for (let attempt = 0; attempt < 60 && rc === null; attempt++) {  // up to ~5 min
+			if (attempt) await sleep(5000);  // check first, wait only while there is nothing to report yet
+			const update = await rootReport();
+			if (update.rc != null) rc = update.rc;
+			else if (attempt && attempt % 6 === 0) log(`still installing... ${attempt * 5}s`);
+		}
+		if (rc === '0') {
+			setStatus('done - reboot the TV now', '#7dff9b');
+			log('rooting complete - reboot the TV now to finish rooting', '#7dff9b');
+		} else if (rc !== null) {
+			setStatus('the install failed', '#ff7474');
+			log(`rooted, but the installer exited with code ${rc} - the TV screen shows what went wrong`, '#ff7474');
+		} else {
+			setStatus('still installing - see the TV', '#ff6b6b');
+			log('the installer is taking very long - it may still be working, watch the TV screen', '#ff6b6b');
+		}
+		log('done')
+
+
+		// let every queued log reach the server before asking it to shut down
+		await logQueue;
+		fetch('/exit').catch(() => { });
+	}
+	run().catch(e => log('ERROR ' + e));
+</script>
