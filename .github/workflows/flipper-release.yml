@@ -1,0 +1,121 @@
+name: flipper release
+
+# builds the flipper binary from flipper.c on github's runners, signs its slsa
+# build provenance (so anyone can prove the binary really was built from this
+# source), and attaches it to a release - this only ever runs when started
+# by hand, and apart from adding the release's tag it never changes the repo
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "tag name for the release - defaults to flipper-<utc date and time>"
+        type: string
+        required: false
+
+jobs:
+  build:
+    # pinned, so the compiler stays on the same major version - apt still pulls
+    # the newest patch release of it, and the exact version goes in the notes
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write      # mint the oidc token that signs the provenance
+      attestations: write  # store the provenance where anyone can check it
+      contents: write      # create the release (and its tag)
+    env:
+      # the command from the top of flipper.c - also printed in the release notes
+      CC: arm-linux-gnueabi-gcc
+      CFLAGS: -march=armv7-a -mthumb -Os -static -s
+    steps:
+      - uses: actions/checkout@v5
+
+      # settle the tag first, so a bad or taken name fails before anything is
+      # built or signed - an existing tag could point at some other commit
+      - name: pick the release tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${TAG:-flipper-$(date -u +%Y%m%d-%H%M)}"
+          if ! git check-ref-format "refs/tags/$TAG"; then
+            echo "::error::'$TAG' is not a valid tag name"
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null; then
+            echo "::error::tag $TAG already exists - pick another name"
+            exit 1
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: build flipper
+        run: |
+          sudo apt-get update
+          # libc6-dev-armel-cross holds the static libc that -static needs - it is
+          # only a "recommends" of the compiler, so ask for it by name
+          sudo apt-get install -y gcc-arm-linux-gnueabi libc6-dev-armel-cross
+          cd webroot/assets/flipperbro
+          $CC $CFLAGS -o flipper flipper.c
+          sha256sum flipper > flipper.sha256
+          # the TV is no x86 - stop here unless this really is an ARM binary
+          file flipper
+          file flipper | grep -q 'ARM, EABI5' || { echo "::error::flipper is not an ARM EABI5 binary"; exit 1; }
+
+      # signs a provenance statement for the binary (which repo, which commit,
+      # which workflow built it) - done before the release, so we never publish
+      # a binary we could not attest
+      - name: sign the build provenance
+        id: attest
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ github.workspace }}/webroot/assets/flipperbro/flipper
+
+      - name: create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
+        run: |
+          cd webroot/assets/flipperbro
+          REPO_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          HASH="$(cut -d' ' -f1 flipper.sha256)"
+          SIZE="$(numfmt --to=iec-i --suffix=B "$(stat -c %s flipper)")"
+          GCC_VERSION="$($CC --version | head -1)"
+          WORKFLOW="${GITHUB_WORKFLOW_REF%@*}"  # owner/repo/.github/workflows/<this file>
+
+          # unquoted heredoc so the $variables fill in - that is why the inline
+          # code backticks are written \` and the code blocks use ~~~ fences
+          cat > notes.md << EOF
+          > [!NOTE]
+          > This is not a release of the project. It only hosts \`flipper\`, a small ARM helper binary that the project's Python script downloads by itself. To use the project, clone [the repository]($REPO_URL) or download it as a ZIP from there, then follow the instructions in it. You don't need to download anything from this page.
+
+          \`flipper\` is a static 32-bit ARM Linux binary ($SIZE), built by GitHub Actions from [\`flipper.c\`]($REPO_URL/blob/$GITHUB_SHA/webroot/assets/flipperbro/flipper.c) at commit [\`$SHORT_SHA\`]($REPO_URL/commit/$GITHUB_SHA) and signed with [build provenance]($ATTESTATION_URL), so anyone can check that it really came from that source.
+
+          ### Checking the binary
+
+          SHA-256 (also in \`flipper.sha256\`): \`$HASH\`
+
+          To prove that a copy of \`flipper\`, such as the one the script downloaded, was built from this repo's source at commit \`$SHORT_SHA\` by this workflow, use the [GitHub CLI](https://cli.github.com):
+
+          ~~~sh
+          gh attestation verify path/to/flipper -R $GITHUB_REPOSITORY \\
+            --signer-workflow $WORKFLOW \\
+            --source-digest $GITHUB_SHA
+          ~~~
+
+          ### How it was built
+
+          - Commit: [\`$GITHUB_SHA\`]($REPO_URL/commit/$GITHUB_SHA)
+          - Build log: [run #$GITHUB_RUN_NUMBER]($REPO_URL/actions/runs/$GITHUB_RUN_ID)
+          - Runner: \`ubuntu-24.04\`, image \`${ImageVersion:-unknown}\`
+          - Compiler: \`$GCC_VERSION\`
+          - Command: \`$CC $CFLAGS -o flipper flipper.c\`
+          EOF
+
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"  # same notes on the run's summary page
+          # --target: without it, gh tags the default branch's *current* head,
+          # which is not the built commit if the run started from another branch
+          # or main moved on while it ran
+          # --latest: manifestbro.py downloads flipper from
+          # releases/latest/download/flipper, so the flipper release always has
+          # to be the repo's latest one
+          gh release create "$TAG" flipper flipper.sha256 \
+            --target "$GITHUB_SHA" --title "flipper helper binary ($TAG)" --notes-file notes.md --latest
