@@ -5,13 +5,13 @@ the bros save the day again
 
 ## prerequisites for manifestbro
 
-- webos 5.3.0 to webos 11.2.0. Doesn't work with webos 7.6.0-1902 (firmware 04.60.92)
+- webos 5.3.0 to webos 11.2.0. Doesn't work with webos 7.6.0-1902 (firmware 04.60.92). For that firmware use flipperbro.
 - devmode NOT required
 - windows, linux, mac or android computer
 - TV connected to the same local network as your computer
 - the script automatically selects the correct method
 
-## prerequisites flipperbro
+## prerequisites for flipperbro
 
 - requires webos 7.6.0-1902 (firmware 04.60.92).
 - setup [devmode](https://webostv.developer.lge.com/develop/getting-started/developer-mode-app) + enable keyserver in devmode app on the TV + keep devmode app open

@@ -65,6 +65,28 @@
 	<div id="log"></div>
 
 	<script>
+		// report JS errors back to the launcher, so bug reports are more useful.
+		// also shows the error on the TV screen in red instead of nothing
+		// it has to be own script
+		// helps better diagnose issues like this one https://github.com/slatinsky/manifestbro/issues/7
+
+		// report JS errors back to the launcher, so bug reports are more useful.
+		// also shows the error on the TV screen in red instead of nothing
+		// helps better diagnose issues like this one https://github.com/slatinsky/manifestbro/issues/7
+		//
+		// it has to be its own script block, because the browser
+		// parses every script block as a whole before running it, and one syntax
+		// error means nothing in that block runs, the window.onerror line included.
+		window.onerror = function (message, source, line, column) {
+			var text = 'JS error: ' + message + (line ? ' (' + source.split('/').pop() + ':' + line + ':' + column + ')' : '');
+			fetch('/log?m=' + encodeURIComponent(text)).catch(function () { });  // best effort, the launcher may be gone already
+			var status = document.getElementById('status');
+			status.textContent = text;  // the big status line is free anyway - the race page is dead
+			status.className = 'red';
+		};
+	</script>
+
+	<script>
 		(function () {
 			'use strict';
 
@@ -346,8 +368,8 @@
 					// JSON string, so parse it - on failure show '?'s like manifestbro does
 					const tvInfo = JSON.parse(await call('luna://com.webos.service.tv.systemproperty/getSystemInfo',
 						{ keys: ['modelName', 'otaId', 'firmwareVersion', 'sdkVersion'] }).catch(() => '{}'));
-					let tvInfoHuman = `${tvInfo.modelName ?? '?'} (otaId ${tvInfo.otaId ?? '?'}, ` +
-						`firmware ${tvInfo.firmwareVersion ?? '?'}, sdkVersion ${tvInfo.sdkVersion ?? '?'})`;
+					let tvInfoHuman = `${tvInfo.modelName || '?'} (otaId ${tvInfo.otaId || '?'}, ` +
+						`firmware ${tvInfo.firmwareVersion || '?'}, sdkVersion ${tvInfo.sdkVersion || '?'})`;
 					tvinfoDiv.textContent = tvInfoHuman;
 					log(tvInfoHuman);  // the log also goes to the computer
 				} catch (e) {

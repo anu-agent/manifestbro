@@ -982,6 +982,9 @@ def talk_to_tv():
         else:
             app_name, app_id, params = "tinybrowser", "com.webos.app.tinybrowser", {"contentTarget": page_url}
 
+        ## launching a running app does not reload its page (voiceweb keeps
+        ## showing the old one, a rerun would look stuck), so close it first
+        ssap_close(ws, app_id)
         print(f"launching {app_name} -> {page_url}")
         ssap_launch(ws, app_id, params)
         print(f"opened {page_url} on the TV via {app_name}. CTRL+C to exit")
