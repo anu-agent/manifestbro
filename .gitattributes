@@ -1,0 +1,10 @@
+## git on windows converts text files to CRLF on checkout by default (core.autocrlf).
+## The TV cannot use files with CRLF line endings: the \r characters break every shell script
+## and the D-Bus service file the script serves to the TV.
+##
+## this file forces unix LF line endings in the working tree on every platform, so a windows checkout is usable as-is
+## (as an additional "defense" I have added repair step to manifestbro.py, in case something else (like an editor) somehow converts them)
+##
+## this fixes https://github.com/slatinsky/manifestbro/issues/4
+* text=auto eol=lf
+*.bat text eol=crlf

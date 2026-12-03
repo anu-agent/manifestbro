@@ -122,6 +122,27 @@ def red(text):
     return f"\033[31m{text}\033[0m"
 
 
+## wrong CRLF line ending issue on windows should be already fixed by adding .gitattributes file,
+## but convert the files just in case before we start using them
+## bad line endings break shell scripts and D-Bus service file
+
+crlf_fixed = []
+for rel_path in required_files:
+    ## do not match the binaries (fix only these files)
+    if not rel_path.endswith((".sh", ".service", ".json", ".js")):
+        continue
+    full_path = os.path.join(script_dir, *rel_path.split("/"))
+    with open(full_path, "rb") as file:
+        data = file.read()
+    if b"\r\n" not in data:  ## the file already has correct line endings
+        continue
+    with open(full_path, "wb") as file:
+        file.write(data.replace(b"\r\n", b"\n"))
+    crlf_fixed.append(rel_path)
+if crlf_fixed:
+    print(orange(f"fixed windows CRLF line endings in: {', '.join(crlf_fixed)} (the TV cannot run files with them)"))
+
+
 ## save a key file that only the current user can read (ssh refuses keys that other users can read ... and it is a secret anyway)
 def write_private_file(path, data):
     with open(path, "wb") as f:
