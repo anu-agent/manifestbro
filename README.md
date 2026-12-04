@@ -69,3 +69,8 @@ if any autodetection fails, you can override it with cli params like in this exa
 python3 manifestbro.py --local-ip 192.168.77.167 --local-port 50000 --tv-ip 192.168.77.113
 ```
 
+## license
+
+GNU AGPL v3.0 - see [LICENSE](LICENSE).
+
+If you fork or redistribute this project, please give it a different name and branding so users don't confuse it with the original.
